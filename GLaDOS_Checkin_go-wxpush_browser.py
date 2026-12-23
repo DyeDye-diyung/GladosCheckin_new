@@ -230,6 +230,102 @@ def read_json_response(response):
     return data if isinstance(data, dict) else None
 
 
+def recover_checkin_page(page, domain):
+    """如果签到页面被重定向到首页，尝试恢复已有登录会话。"""
+
+    try:
+        current = urlsplit(page.current_url())
+
+        # 仅对当前账号域名的 HTTPS 首页执行恢复操作
+        if (
+            current.scheme != "https"
+            or current.hostname != domain
+            or current.path not in ("", "/")
+        ):
+            return
+
+        logging.warning(
+            "[%s] 签到页面被重定向至首页，尝试恢复登录会话",
+            domain,
+        )
+
+        links = page.find(
+            tag_name="a",
+            find_all=True,
+            timeout=5,
+            raise_exc=False,
+        ) or []
+
+        login_link = None
+
+        for link in links:
+            if link.text().strip().lower() == "log in":
+                login_link = link
+                break
+
+        if login_link is None:
+            logging.warning("[%s] 未找到首页 Log in 链接", domain)
+            return
+
+        # 再次确认仍在当前域名首页，避免页面已经发生跳转
+        current = urlsplit(page.current_url())
+        if (
+            current.scheme != "https"
+            or current.hostname != domain
+            or current.path not in ("", "/")
+        ):
+            return
+
+        logging.info("[%s] 正在点击首页 Log in 链接...", domain)
+        login_link.click()
+
+        # 只点击一次，最多等待 15 秒返回控制面板
+        deadline = time.monotonic() + 15
+
+        while time.monotonic() < deadline:
+            time.sleep(1)
+
+            current = urlsplit(page.current_url())
+
+            if current.scheme != "https" or current.hostname != domain:
+                continue
+
+            path = current.path.rstrip("/")
+
+            if path == "/console/checkin":
+                time.sleep(3)
+                logging.info(
+                    "[%s] 已返回签到页面，等待原有登录状态检查",
+                    domain,
+                )
+                return
+
+            if path == "/console" or path.startswith("/console/"):
+                logging.info(
+                    "[%s] 已返回控制面板，重新打开签到页面",
+                    domain,
+                )
+
+                page.go_to(
+                    f"https://{domain}/console/checkin",
+                    timeout=60,
+                )
+                time.sleep(3)
+                return
+
+        logging.warning(
+            "[%s] 登录会话恢复超时，将继续原有登录状态检查",
+            domain,
+        )
+
+    except Exception as exc:
+        logging.warning(
+            "[%s] 首页登录恢复操作异常：%s，将继续原有登录状态检查",
+            domain,
+            type(exc).__name__,
+        )
+
+
 def find_checkin_button(page):
     """等待 Checkin 按钮出现。"""
 
@@ -482,6 +578,9 @@ def browser_checkin(
             domain,
         )
 
+        # 如果被重定向到首页，尝试通过官网 Log in 恢复已有会话
+        recover_checkin_page(page, domain)
+
         # ----------------------------------------------------
         # 2. 检查域名是否跳转
         # ----------------------------------------------------
@@ -616,6 +715,31 @@ def browser_checkin(
             "[%s] 登录有效，账号身份已确认",
             domain,
         )
+
+        # 登录及账号身份已确认，再核对是否真正进入签到页面
+        current = urlsplit(page.current_url())
+
+        if (
+            current.scheme != "https"
+            or current.hostname != domain
+            or current.path.rstrip("/") != "/console/checkin"
+        ):
+            keep_page_open = True
+            bring_page_to_front(page)
+
+            logging.warning(
+                "[%s] 登录状态有效，但未能进入签到页面",
+                domain,
+            )
+
+            return make_result(
+                "page_navigation_error",
+                f"❌ {domain} 登录状态有效，但未能进入签到页面。"
+                "请通过 NAS Chromium VNC 检查保留的标签页。"
+                "本次未执行签到和兑换。",
+                email=email,
+                leftdays=leftdays,
+            )
 
         # ----------------------------------------------------
         # 6. 等待 Turnstile
